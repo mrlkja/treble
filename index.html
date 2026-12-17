@@ -46,6 +46,9 @@
   .muted { color: var(--muted); }
   .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
   .seg button { border: 0; border-radius: 0; }
+  button.primary { background: var(--accent); color: #00140f; font-weight: 700; flex: 1; padding: 9px; }
+  #autoMsg, #countMsg { min-height: 1.4em; }
+  #hist { list-style: none; padding: 0; margin: 0; }
   kbd { background: #2a313a; border-radius: 3px; padding: 0 4px; font-size: 11px; }
 </style>
 </head>
@@ -66,7 +69,7 @@
   <span style="flex:1"></span>
   <div class="seg">
     <button id="modeCal" class="on">Kalibrieren</button>
-    <button id="modeTest">Testen / Zählen</button>
+    <button id="modeTest">Zählen</button>
   </div>
 </header>
 
@@ -79,6 +82,9 @@
 <aside>
   <div id="calPanel">
     <h2>Kalibrierung</h2>
+    <div class="row"><button id="btnAuto" class="primary">Automatisch kalibrieren</button></div>
+    <div id="autoMsg" class="muted"></div>
+    <div class="row"><span class="muted" style="flex:1">20 nicht oben?</span><button id="rotL">◀ drehen</button><button id="rotR">drehen ▶</button></div>
     <div id="hint">Ziehe die Punkte exakt auf die markierten Stellen der Scheibe.</div>
     <div class="row">
       <button id="btnSeq">Punkte nacheinander klicken</button>
@@ -98,11 +104,16 @@
   </div>
 
   <div id="testPanel" hidden>
-    <h2>Würfe</h2>
-    <p class="muted" style="margin-top:0">Klicke auf eine Stelle im Bild – das Feld wird über das Grid bestimmt. So prüfst du, wie genau das Grid sitzt.</p>
+    <h2>Zählen</h2>
+    <div class="row"><label><input type="checkbox" id="autoCount" checked> Darts automatisch erkennen</label></div>
+    <div id="countMsg" class="muted"></div>
     <ul id="darts"></ul>
     <div class="row" style="font-size:16px"><b>Summe: <span id="sum">0</span></b></div>
-    <div class="row"><button id="btnClear">Leeren</button></div>
+    <div class="row"><button id="btnClear">Darts gezogen · neue Runde</button></div>
+    <div class="row"><label>Schwelle</label><input type="range" id="sens" min="10" max="60" value="28"></div>
+    <p class="muted">Niedrigere Schwelle = empfindlicher. Klick ins Bild fügt einen Dart von Hand hinzu, Klick auf eine Markierung entfernt ihn. Kamera muss fest stehen, Licht möglichst gleichmäßig.</p>
+    <h2>Letzte Runden</h2>
+    <ul id="hist" class="muted"></ul>
   </div>
 
   <h2>Anzeige</h2>
@@ -307,6 +318,8 @@ function setSource(kind, W, H, key) {
   $('empty').hidden = true;
   loadCalibration();
   fit();
+  AD.ref = null; state.darts = []; renderDarts();
+  if (state.needAuto) setTimeout(autoCalibrate, kind === 'video' ? 1200 : 50);
 }
 
 // ---------------------------------------------------------------------------
@@ -321,10 +334,11 @@ function ensurePoints() {
   activePts().forEach(p => { if (!state.pts[p.id]) state.pts[p.id] = apply(map, ...p.board); });
 }
 function loadCalibration() {
-  state.pts = {}; state.H = null;
+  state.pts = {}; state.H = null; state.needAuto = true;
   try {
     const d = JSON.parse(localStorage.getItem('treble-cal:' + state.srcKey) || 'null');
     if (d) {
+      state.needAuto = false;
       state.pts = d.pts || {};
       if (d.groups) { $('gBull').checked = d.groups.includes('bull'); $('gExtra').checked = d.groups.includes('x'); $('gTriple').checked = d.groups.includes('t'); }
     }
@@ -553,8 +567,10 @@ view.addEventListener('pointerdown', e => {
   if (!state.source) return;
   const p = evtPos(e);
   if (state.mode === 'test') {
+    const k = pxPerCss(), hit = state.darts.findIndex(d => Math.hypot(d.p[0] - p[0], d.p[1] - p[1]) < 14 * k);
+    if (hit >= 0) { state.darts.splice(hit, 1); renderDarts(); return; }
     const f = fieldAt(p); if (!f) return;
-    if (state.darts.length >= 3) state.darts = [];
+    if (state.darts.length >= 3) newTurn(true);
     state.darts.push({ p, f }); renderDarts(); return;
   }
   if (state.seq) {
@@ -610,13 +626,378 @@ function fillMissingFromH() {
   recompute();
 }
 function renderDarts() {
-  $('darts').innerHTML = state.darts.map((d, i) => `<li>Dart ${i + 1}: <b>${d.f.name}</b> <span class="muted">(${d.f.score})</span></li>`).join('');
+  $('darts').innerHTML = state.darts.map((d, i) => `<li>Dart ${i + 1}: <b>${d.f.name}</b> <span class="muted">(${d.f.score}${d.idx ? '' : ', von Hand'})</span></li>`).join('');
   $('sum').textContent = state.darts.reduce((s, d) => s + d.f.score, 0);
+  $('hist').innerHTML = AD.hist.slice(0, 10).map(h => `<li>${h.names} = <b>${h.sum}</b></li>`).join('');
+}
+function newTurn(record) {
+  if (record && state.darts.length)
+    AD.hist.unshift({ names: state.darts.map(d => d.f.name).join(', '), sum: state.darts.reduce((s, d) => s + d.f.score, 0) });
+  state.darts = []; renderDarts();
 }
 function setMode(m) {
-  state.mode = m;
+  state.mode = m; AD.ref = null;
   $('modeCal').classList.toggle('on', m === 'cal'); $('modeTest').classList.toggle('on', m === 'test');
   $('calPanel').hidden = m !== 'cal'; $('testPanel').hidden = m !== 'test';
+}
+
+// ---------------------------------------------------------------------------
+// Bildanalyse – gemeinsame Helfer
+// ---------------------------------------------------------------------------
+const c01 = v => v < 0 ? 0 : v > 1 ? 1 : v;
+const work = document.createElement('canvas');
+const wctx = work.getContext('2d', { willReadFrequently: true });
+const tick = () => new Promise(r => setTimeout(r, 0));
+
+// Aktuelles Bild verkleinert (max. Breite maxW) als Pixeldaten holen
+function grab(maxW) {
+  const src = sourceEl(); if (!src) return null;
+  const s = Math.min(1, maxW / state.W), w = Math.round(state.W * s), h = Math.round(state.Ht * s);
+  work.width = w; work.height = h; wctx.drawImage(src, 0, 0, w, h);
+  return { d: wctx.getImageData(0, 0, w, h).data, w, h, s };
+}
+function boxBlur(a, w, h, r) {
+  if (r < 1) return a;
+  const t = new Float32Array(a.length), o = new Float32Array(a.length), k = 2 * r + 1;
+  for (let y = 0; y < h; y++) {
+    const row = y * w; let s = 0;
+    for (let x = -r; x <= r; x++) s += a[row + Math.min(w - 1, Math.max(0, x))];
+    for (let x = 0; x < w; x++) { t[row + x] = s / k; s += a[row + Math.min(w - 1, x + r + 1)] - a[row + Math.max(0, x - r)]; }
+  }
+  for (let x = 0; x < w; x++) {
+    let s = 0;
+    for (let y = -r; y <= r; y++) s += t[Math.min(h - 1, Math.max(0, y)) * w + x];
+    for (let y = 0; y < h; y++) { o[y * w + x] = s / k; s += t[Math.min(h - 1, y + r + 1) * w + x] - t[Math.max(0, y - r) * w + x]; }
+  }
+  return o;
+}
+
+// ---------------------------------------------------------------------------
+// Automatische Kalibrierung
+// Idee: Jeder Bildpunkt bekommt Wahrscheinlichkeiten für rot / grün / schwarz / hell.
+// Ein Modell der Scheibe (Tausende Stichproben mit bekannter Farbe) wird per
+// Homographie ins Bild projiziert und so lange verschoben, bis es maximal passt.
+// ---------------------------------------------------------------------------
+function colorMaps(f) {
+  const n = f.w * f.h, Rm = new Float32Array(n), Gm = new Float32Array(n), V = new Float32Array(n), d = f.d;
+  for (let i = 0; i < n; i++) {
+    const r = d[4 * i] / 255, g = d[4 * i + 1] / 255, b = d[4 * i + 2] / 255;
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), c = mx - mn;
+    V[i] = mx; if (c < 1e-6) continue;
+    let h = mx === r ? ((g - b) / c) % 6 : mx === g ? (b - r) / c + 2 : (r - g) / c + 4;
+    h *= 60; if (h < 0) h += 360;
+    const sf = c01((c / mx - 0.25) / 0.2) * c01((mx - 0.12) / 0.15);
+    // Rot eng fassen, sonst wird Holz/Braun (Farbton ~20°) mit erkannt
+    const hr = h > 180 ? 360 - h : h, rw = h > 180 ? 14 : 8;
+    Rm[i] = sf * c01(1 - (hr - rw) / 10);
+    Gm[i] = sf * c01(1 - (Math.abs(h - 140) - 35) / 25);
+  }
+  return { R: Rm, G: Gm, V, w: f.w, h: f.h };
+}
+// Schwarz/Hell-Trennung mit Otsu-Schwelle, danach alles leicht weichzeichnen
+function finishMaps(m, t, blur) {
+  const n = m.w * m.h, D = new Float32Array(n), L = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const free = 1 - Math.max(m.R[i], m.G[i]), dk = 1 / (1 + Math.exp((m.V[i] - t) / 0.04));
+    D[i] = free * dk; L[i] = free * (1 - dk);
+  }
+  m.P = [m.R, m.G, D, L].map(a => boxBlur(a, m.w, m.h, blur));
+  return m;
+}
+function otsu(vals) {
+  const hist = new Array(64).fill(0); vals.forEach(v => hist[Math.min(63, v * 64 | 0)]++);
+  const n = vals.length; let sum = 0; hist.forEach((c, i) => sum += i * c);
+  let wb = 0, sb = 0, best = 0, th = 0.4;
+  for (let i = 0; i < 64; i++) {
+    wb += hist[i]; if (!wb || wb === n) continue;
+    sb += i * hist[i];
+    const mb = sb / wb, mf = (sum - sb) / (n - wb), v = wb * (n - wb) * (mb - mf) ** 2;
+    if (v > best) { best = v; th = (i + 1) / 64; }
+  }
+  return th;
+}
+// Farbklasse eines Scheibenpunkts: 0 rot, 1 grün, 2 schwarz, 3 hell
+function boardClass(x, y) {
+  const r = Math.hypot(x, y);
+  if (r <= R.bull) return 0; if (r <= R.outerBull) return 1; if (r > R.doubleOut) return 2;
+  const a = Math.atan2(y, x) / deg, i = Math.floor((((90 - a + 9) % 360) + 360) % 360 / 18), dark = i % 2 === 0;
+  const ring = (r > R.trebleIn && r <= R.trebleOut) || r > R.doubleIn;
+  return ring ? (dark ? 0 : 1) : (dark ? 2 : 3);
+}
+const SAMPLES = (() => {
+  let seed = 20261217; const rnd = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296;
+  const N = 9000, x = new Float64Array(N), y = new Float64Array(N), c = new Uint8Array(N), w = new Float32Array(N);
+  let wsum = 0, colR2 = 0, colN = 0;
+  for (let k = 0; k < N; k++) {
+    const r = 186 * Math.sqrt(rnd()), [px, py] = polar(r, 360 * rnd());
+    x[k] = px; y[k] = py; c[k] = boardClass(px, py); w[k] = r > R.doubleOut ? 0.35 : 1; wsum += w[k];
+    if (c[k] < 2 && r <= R.doubleOut) { colR2 += r * r; colN++; }
+  }
+  return { x, y, c, w, N, wsum, sigma: Math.sqrt(colR2 / colN / 2) };
+})();
+function score(H, m, wantAcc) {
+  const S = SAMPLES, [P0, P1, P2, P3] = m.P, W = m.w, Hh = m.h, P = [P0, P1, P2, P3];
+  let tot = 0, ok = 0;
+  for (let k = 0; k < S.N; k++) {
+    const X = S.x[k], Y = S.y[k], den = H[6] * X + H[7] * Y + H[8];
+    // -0.5: Pixel i deckt [i, i+1) ab, sein Mittelpunkt liegt bei i+0.5
+    const u = (H[0] * X + H[1] * Y + H[2]) / den - 0.5, v = (H[3] * X + H[4] * Y + H[5]) / den - 0.5;
+    if (!(u >= 0 && v >= 0 && u < W - 1 && v < Hh - 1)) { tot -= 0.5 * S.w[k]; continue; }
+    const xi = u | 0, yi = v | 0, fx = u - xi, fy = v - yi, i = yi * W + xi;
+    const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy, c = S.c[k];
+    let pe = 0, po = 0;
+    for (let q = 0; q < 4; q++) {
+      const A = P[q], val = A[i] * w00 + A[i + 1] * w10 + A[i + W] * w01 + A[i + W + 1] * w11;
+      if (q === c) pe = val; else if (val > po) po = val;
+    }
+    tot += S.w[k] * (pe - po);
+    if (pe > po) ok++;
+  }
+  return wantAcc ? { s: tot / S.wsum, acc: ok / S.N } : tot / S.wsum;
+}
+// Grobe Lage: Schwerpunkt + Kovarianz der roten/grünen Pixel ergibt die Ellipse
+function ellipseFromColor(m) {
+  const { R: Rm, G: Gm, w, h } = m; let cx = 0, cy = 0, C = null;
+  // Nur Stellen, an denen rot UND grün nahe beieinander liegen – das gibt es fast nur auf der Scheibe
+  const br = Math.max(6, Math.round(w / 34)), bR = boxBlur(Rm, w, h, br), bG = boxBlur(Gm, w, h, br);
+  for (let it = 0; it < 6; it++) {
+    let sw = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, iv = null;
+    if (C) { const det = C[0] * C[2] - C[1] * C[1]; iv = [C[2] / det, -C[1] / det, C[0] / det]; }
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x, p = Math.max(Rm[i], Gm[i]); if (p < 0.5 || bR[i] < 0.03 || bG[i] < 0.03) continue;
+      if (iv) { const dx = x - cx, dy = y - cy; if (dx * dx * iv[0] + 2 * dx * dy * iv[1] + dy * dy * iv[2] > 2.2 * 2.2) continue; }
+      sw += p; sx += p * x; sy += p * y; sxx += p * x * x; syy += p * y * y; sxy += p * x * y;
+    }
+    if (sw < 40) return null;
+    cx = sx / sw; cy = sy / sw;
+    C = [sxx / sw - cx * cx, sxy / sw - cx * cy, syy / sw - cy * cy];
+  }
+  return { cx, cy, C };
+}
+const scaleH = (H, f) => [H[0] * f, H[1] * f, H[2] * f, H[3] * f, H[4] * f, H[5] * f, H[6], H[7], H[8]];
+const BASE = [0, 5, 10, 15].map(i => polar(R.doubleOut, boundaryAngle(i)));
+// Musterverfeinerung: 4 Eckpunkte (8 Zahlen) + Gesamtverschiebung, Schrittweite halbiert sich
+function refine(H0, m, step, minStep, maxEval) {
+  let P = BASE.flatMap(b => apply(H0, ...b));
+  const toH = P => homography(BASE, [[P[0], P[1]], [P[2], P[3]], [P[4], P[5]], [P[6], P[7]]]);
+  const f = P => { const H = toH(P); return H ? score(H, m) : -1e9; };
+  let cur = f(P), ev = 0;
+  while (step >= minStep && ev < maxEval) {
+    let improved = false;
+    for (let j = 0; j < 10; j++) for (const sg of [1, -1]) {
+      const Q = P.slice();
+      if (j < 8) Q[j] += sg * step; else for (let q = j - 8; q < 8; q += 2) Q[q] += sg * step;
+      const v = f(Q); ev++;
+      if (v > cur) { cur = v; P = Q; improved = true; }
+    }
+    if (!improved) step /= 2;
+  }
+  return toH(P);
+}
+async function autoCalibrate() {
+  if (!state.source || state.autoBusy) return;
+  state.autoBusy = true;
+  const msg = $('autoMsg'), btn = $('btnAuto');
+  btn.disabled = true; msg.style.color = ''; msg.textContent = 'Suche Scheibe …';
+  await tick();
+  try {
+    const f1 = grab(480), m1 = colorMaps(f1), e = ellipseFromColor(m1);
+    if (!e) throw new Error('Keine rot/grünen Felder gefunden. Ist die Scheibe im Bild und gut beleuchtet?');
+    // Helligkeitsschwelle schwarz/hell innerhalb der Scheibe
+    const iv = (() => { const C = e.C, det = C[0] * C[2] - C[1] * C[1]; return [C[2] / det, -C[1] / det, C[0] / det]; })();
+    const vals = [];
+    for (let y = 0; y < m1.h; y += 2) for (let x = 0; x < m1.w; x += 2) {
+      const i = y * m1.w + x, dx = x - e.cx, dy = y - e.cy;
+      if (Math.max(m1.R[i], m1.G[i]) < 0.3 && dx * dx * iv[0] + 2 * dx * dy * iv[1] + dy * dy * iv[2] < 1.5 * 1.5) vals.push(m1.V[i]);
+    }
+    const th = vals.length > 50 ? otsu(vals) : 0.4;
+    finishMaps(m1, th, 2);
+    // Ellipse -> affine Startlösung, Drehwinkel absuchen
+    const [a, b, c] = e.C, sd = Math.sqrt(a * c - b * b), tq = Math.sqrt(a + c + 2 * sd);
+    const M0 = [(a + sd) / tq / SAMPLES.sigma, b / tq / SAMPLES.sigma, (c + sd) / tq / SAMPLES.sigma];
+    const affH = (t, k) => {
+      const co = Math.cos(t * deg), si = Math.sin(t * deg);
+      const A = [k * (M0[0] * co + M0[1] * si), k * (M0[0] * si - M0[1] * co), k * (M0[1] * co + M0[2] * si), k * (M0[1] * si - M0[2] * co)];
+      return [A[0], A[1], e.cx, A[2], A[3], e.cy, 0, 0, 1];
+    };
+    const cand = [];
+    for (const k of [0.88, 0.94, 1, 1.06, 1.12]) for (let t = 0; t < 36; t += 1.5) cand.push({ t, k, s: score(affH(t, k), m1) });
+    cand.sort((x, y) => y.s - x.s);
+    // Mehrere verschiedene Startwinkel verfeinern (bei schrägem Blick ist die Grobschätzung unsicher)
+    const starts = [];
+    for (const c of cand) {
+      if (starts.every(o => Math.min(Math.abs(o.t - c.t), 36 - Math.abs(o.t - c.t)) >= 5)) starts.push(c);
+      if (starts.length >= 4) break;
+    }
+    let H = null, hs = -1e9;
+    for (const c of starts) {
+      const Hc = refine(affH(c.t, c.k), m1, 4, 0.25, 900), sc = score(Hc, m1);
+      if (sc > hs) { hs = sc; H = Hc; }
+      await tick();
+    }
+    // Farbmuster wiederholt sich alle 36° – nimm die Lage, bei der die 20 im Bild oben ist
+    let bestUp = Infinity, Hbest = H;
+    for (let j = 0; j < 10; j++) {
+      const a = 36 * j * deg, Hr = mul3(H, [Math.cos(a), -Math.sin(a), 0, Math.sin(a), Math.cos(a), 0, 0, 0, 1]);
+      const c0 = apply(Hr, 0, 0), up = apply(Hr, 0, 60), dy = (up[1] - c0[1]) / Math.hypot(up[0] - c0[0], up[1] - c0[1]);
+      if (dy < bestUp) { bestUp = dy; Hbest = Hr; }
+    }
+    H = refine(Hbest, m1, 1, 0.2, 600);
+    msg.textContent = 'Verfeinere …'; await tick();
+    let s = f1.s, res = null;
+    for (const [W, blur] of [[960, 2], [1920, 1]]) {
+      const f = grab(W); if (f.s <= s + 1e-9 && W !== 960) continue;
+      const m = finishMaps(colorMaps(f), th, blur);
+      H = refine(scaleH(H, f.s / s), m, 2, 0.08, 1400); s = f.s;
+      res = score(H, m, true); await tick();
+    }
+    if (!res) res = score(H, m1, true);
+    const Hf = scaleH(H, 1 / s);
+    CAL.forEach(p => { state.pts[p.id] = apply(Hf, ...p.board); });
+    recompute(); saveCalibration();
+    const pct = Math.round(res.acc * 100);
+    msg.style.color = pct >= 80 ? 'var(--accent)' : pct >= 65 ? 'var(--warn)' : 'var(--bad)';
+    msg.textContent = `Fertig – ${pct} % der Scheibe passen zum Grid.` + (pct < 75 ? ' Bitte prüfen / Punkte nachziehen.' : '');
+  } catch (err) {
+    console.error(err); msg.style.color = 'var(--bad)'; msg.textContent = err.message;
+  } finally { btn.disabled = false; state.autoBusy = false; }
+}
+function rotateCal(dir) {
+  if (!state.H) return;
+  const a = dir * 36 * deg, Hr = mul3(state.H, [Math.cos(a), -Math.sin(a), 0, Math.sin(a), Math.cos(a), 0, 0, 0, 1]);
+  CAL.forEach(p => { if (state.pts[p.id]) state.pts[p.id] = apply(Hr, ...p.board); });
+  recompute(); saveCalibration();
+}
+
+// ---------------------------------------------------------------------------
+// Automatische Dart-Erkennung
+// Ein Referenzbild (Zustand ohne neuen Dart) wird mit dem aktuellen Bild verglichen.
+// Sobald nach einer Bewegung wieder Ruhe ist, wird die neue Veränderung ausgewertet:
+// längliche Fläche = Dart, das schmale Ende = Spitze.
+// ---------------------------------------------------------------------------
+const AD = { ref: null, prev: null, stable: 0, done: true, last: 0, mask: null, maskKey: '', maskN: 0, hist: [] };
+const setCount = t => { $('countMsg').textContent = t; };
+function grayGrab() {
+  // Farbbild (RGB) in kleiner Auflösung – Farbe macht silberne Spitzen auf hellem Grund sichtbar
+  const f = grab(640); if (!f) return null;
+  const n = f.w * f.h, g = new Uint8ClampedArray(3 * n);
+  for (let i = 0; i < n; i++) { g[3 * i] = f.d[4 * i]; g[3 * i + 1] = f.d[4 * i + 1]; g[3 * i + 2] = f.d[4 * i + 2]; }
+  return { g, w: f.w, h: f.h, s: f.s };
+}
+const pdiff = (a, b, i) => Math.max(Math.abs(a[3 * i] - b[3 * i]), Math.abs(a[3 * i + 1] - b[3 * i + 1]), Math.abs(a[3 * i + 2] - b[3 * i + 2]));
+function boardMask(w, h, s) {
+  const key = state.H.join() + '|' + w;
+  if (AD.maskKey === key) return AD.mask;
+  const M = new Uint8Array(w * h); let n = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const [bx, by] = apply(state.Hinv, (x + 0.5) / s, (y + 0.5) / s);
+    if (bx * bx + by * by < 235 * 235) { M[y * w + x] = 1; n++; }
+  }
+  AD.mask = M; AD.maskKey = key; AD.maskN = n; return M;
+}
+function autoTick(now) {
+  if (state.mode !== 'test' || !$('autoCount').checked || !state.Hinv || state.freeze) return;
+  if (now - AD.last < 100) return; AD.last = now;
+  const F = grayGrab(); if (!F) return;
+  const M = boardMask(F.w, F.h, F.s), n = F.w * F.h;
+  if (!AD.ref || AD.ref.length !== F.g.length) {
+    AD.ref = F.g; AD.prev = F.g; AD.done = true; setCount('Bereit – wirf!'); return;
+  }
+  const thr = +$('sens').value, minBlob = Math.max(20, n * 0.00006);
+  let moving = 0;
+  for (let i = 0; i < n; i++) if (M[i] && pdiff(F.g, AD.prev, i) > thr) moving++;
+  AD.prev = F.g;
+  if (moving > minBlob * 0.5) { AD.stable = 0; AD.done = false; setCount('Bewegung …'); return; }
+  if (AD.done || ++AD.stable < 3) return;
+  AD.done = true;
+  analyzeChange(F, M, thr, minBlob);
+}
+function analyzeChange(F, M, thr, minBlob) {
+  const { g, w, h } = F, n = w * h, B = new Uint8Array(n), D = new Float32Array(n);
+  // Wurden Darts herausgezogen? Dann sieht der Bereich wieder aus wie vor dem Dart.
+  const gone = state.darts.filter(d => d.idx && d.w === w).some(d => {
+    let same = 0;
+    d.idx.forEach((i, k) => { if (Math.max(Math.abs(g[3 * i] - d.bg[3 * k]), Math.abs(g[3 * i + 1] - d.bg[3 * k + 1]), Math.abs(g[3 * i + 2] - d.bg[3 * k + 2])) < thr) same++; });
+    return same / d.idx.length > 0.6;
+  });
+  if (gone) { newTurn(true); AD.ref = g; setCount('Darts gezogen – neue Runde. Bereit!'); return; }
+  let tot = 0;
+  for (let i = 0; i < n; i++) if (M[i]) { D[i] = pdiff(g, AD.ref, i); if (D[i] > thr) { B[i] = 1; tot++; } }
+  if (tot > AD.maskN * 0.25) { AD.ref = g; setCount('Große Veränderung (Licht/Kamera?) – Referenz neu gesetzt.'); return; }
+  const comps = components(B, w, h, minBlob);
+  if (!comps.length) { AD.ref = g; setCount('Bereit – wirf!'); return; }
+  comps.sort((a, b) => b.length - a.length);
+  // Teile desselben Darts (z. B. Flight und Barrel getrennt) zusammenfassen
+  const box = c => { let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1; c.forEach(i => { const x = i % w, y = (i / w) | 0; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }); return [x0, y0, x1, y1]; };
+  const gap = Math.max(12, w / 25), mb = box(comps[0]);
+  let idx = comps[0];
+  comps.slice(1).forEach(c => {
+    const b = box(c);
+    if (b[0] - gap <= mb[2] && b[2] + gap >= mb[0] && b[1] - gap <= mb[3] && b[3] + gap >= mb[1]) idx = idx.concat(c);
+  });
+  let tip = tipOf(idx, w);
+  // Spitze weiterverfolgen: dünne, kontrastarme Spitze mit niedrigerer Schwelle bis zum Ende
+  if (tip.length > 2) {
+    const [tx, ty, dx, dy] = tip, low = thr * 0.4; let last = [tx, ty], miss = 0;
+    for (let st = 1; st < w / 12 && miss < 4; st++) {
+      const cx = tx + dx * st, cy = ty + dy * st; let hit = false;
+      for (let o = -1.5; o <= 1.5; o += 0.75) {
+        const x = Math.round(cx - dy * o), y = Math.round(cy + dx * o);
+        if (x >= 0 && y >= 0 && x < w && y < h && M[y * w + x] && D[y * w + x] > low) { hit = true; break; }
+      }
+      if (hit) { last = [cx, cy]; miss = 0; } else miss++;
+    }
+    tip = last;
+  }
+  const p = [(tip[0] + 0.5) / F.s, (tip[1] + 0.5) / F.s], f = fieldAt(p);
+  if (!f) return;
+  if (state.darts.length >= 3) newTurn(true);
+  const bg = new Uint8ClampedArray(3 * idx.length);
+  idx.forEach((i, k) => { bg[3 * k] = AD.ref[3 * i]; bg[3 * k + 1] = AD.ref[3 * i + 1]; bg[3 * k + 2] = AD.ref[3 * i + 2]; });
+  state.darts.push({ p, f, idx: Int32Array.from(idx), bg, w });
+  renderDarts(); AD.ref = g;
+  setCount(`Dart erkannt: ${f.name}`);
+}
+// Zusammenhängende Flächen (Lücken bis 2 px werden überbrückt)
+function components(B, w, h, minSize) {
+  const seen = new Uint8Array(B.length), out = [];
+  for (let s = 0; s < B.length; s++) {
+    if (!B[s] || seen[s]) continue;
+    const st = [s], comp = []; seen[s] = 1;
+    while (st.length) {
+      const i = st.pop(), x = i % w, y = (i / w) | 0; comp.push(i);
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+        const X = x + dx, Y = y + dy; if (X < 0 || Y < 0 || X >= w || Y >= h) continue;
+        const j = Y * w + X; if (B[j] && !seen[j]) { seen[j] = 1; st.push(j); }
+      }
+    }
+    if (comp.length >= minSize) out.push(comp);
+  }
+  return out;
+}
+function tipOf(idx, w) {
+  const n = idx.length; let mx = 0, my = 0;
+  const X = idx.map(i => i % w), Y = idx.map(i => (i / w) | 0);
+  for (let k = 0; k < n; k++) { mx += X[k]; my += Y[k]; } mx /= n; my /= n;
+  let a = 0, b = 0, c = 0;
+  for (let k = 0; k < n; k++) { const dx = X[k] - mx, dy = Y[k] - my; a += dx * dx; b += dx * dy; c += dy * dy; }
+  a /= n; b /= n; c /= n;
+  const l1 = (a + c) / 2 + Math.sqrt(((a - c) / 2) ** 2 + b * b), l2 = (a + c) / 2 - Math.sqrt(((a - c) / 2) ** 2 + b * b);
+  if (l1 < 1e-6 || l1 / Math.max(l2, 1e-6) < 3) return [mx, my]; // rund: Dart kommt frontal, Mitte nehmen
+  let ux = b, uy = l1 - a; if (Math.abs(ux) + Math.abs(uy) < 1e-9) { ux = 1; uy = 0; }
+  const ul = Math.hypot(ux, uy); ux /= ul; uy /= ul;
+  const t = X.map((x, k) => (x - mx) * ux + (Y[k] - my) * uy), q = X.map((x, k) => -(x - mx) * uy + (Y[k] - my) * ux);
+  let tmin = Infinity, tmax = -Infinity; t.forEach(v => { if (v < tmin) tmin = v; if (v > tmax) tmax = v; });
+  // Breitenprofil entlang der Achse: das breiteste Stück ist der Flight, die Spitze liegt am anderen Ende
+  const nb = Math.max(1, Math.ceil((tmax - tmin) / 3)), lo = new Array(nb).fill(Infinity), hi = new Array(nb).fill(-Infinity);
+  t.forEach((v, k) => { const j = Math.min(nb - 1, ((v - tmin) / 3) | 0); if (q[k] < lo[j]) lo[j] = q[k]; if (q[k] > hi[j]) hi[j] = q[k]; });
+  let jw = 0, bw = -1;
+  for (let j = 0; j < nb; j++) { const wdt = hi[j] - lo[j]; if (wdt > bw) { bw = wdt; jw = j; } }
+  const tw = tmin + (jw + 0.5) * 3;
+  const ext = (tw - tmin) > (tmax - tw) ? tmin : tmax; let sx = 0, sy = 0, sn = 0;
+  t.forEach((v, k) => { if (Math.abs(v - ext) <= 1.5) { sx += X[k]; sy += Y[k]; sn++; } });
+  const sg = ext === tmin ? -1 : 1;
+  return [sx / sn, sy / sn, sg * ux, sg * uy]; // Position + Richtung zur Spitze
 }
 
 // ---------------------------------------------------------------------------
@@ -630,7 +1011,10 @@ $('btnImg').onclick = () => $('fileImg').click();
 $('fileImg').onchange = e => { const f = e.target.files[0]; if (f) loadImage(URL.createObjectURL(f), f.name); };
 $('modeCal').onclick = () => setMode('cal');
 $('modeTest').onclick = () => setMode('test');
-$('btnClear').onclick = () => { state.darts = []; renderDarts(); };
+$('btnClear').onclick = () => { newTurn(true); AD.ref = null; };
+$('btnAuto').onclick = autoCalibrate;
+$('rotL').onclick = () => rotateCal(1);
+$('rotR').onclick = () => rotateCal(-1);
 $('btnReset').onclick = () => {
   if (!state.source || !confirm('Kalibrierung für diese Kamera zurücksetzen?')) return;
   localStorage.removeItem('treble-cal:' + state.srcKey); state.pts = {}; state.H = null; ensurePoints(); recompute();
@@ -671,6 +1055,8 @@ const qImg = new URLSearchParams(location.search).get('img');
 if (qImg) loadImage(qImg, qImg);
 drawRef();
 requestAnimationFrame(frame);
+// Dart-Erkennung unabhängig vom Zeichnen, damit sie auch im Hintergrund weiterläuft
+setInterval(() => { try { autoTick(performance.now()); } catch (e) { console.error(e); } }, 100);
 </script>
 </body>
 </html>
