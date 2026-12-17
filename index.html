@@ -111,7 +111,7 @@
     <div class="row" style="font-size:16px"><b>Summe: <span id="sum">0</span></b></div>
     <div class="row"><button id="btnClear">Darts gezogen · neue Runde</button></div>
     <div class="row"><label>Schwelle</label><input type="range" id="sens" min="10" max="60" value="28"></div>
-    <p class="muted">Niedrigere Schwelle = empfindlicher. Klick ins Bild fügt einen Dart von Hand hinzu, Klick auf eine Markierung entfernt ihn. Kamera muss fest stehen, Licht möglichst gleichmäßig.</p>
+    <p class="muted">Niedrigere Schwelle = empfindlicher. Klick ins Bild fügt einen Dart von Hand hinzu. Markierung ziehen = korrigieren, kurz anklicken = entfernen. Kamera muss fest stehen, Licht möglichst gleichmäßig.</p>
     <h2>Letzte Runden</h2>
     <ul id="hist" class="muted"></ul>
   </div>
@@ -568,7 +568,11 @@ view.addEventListener('pointerdown', e => {
   const p = evtPos(e);
   if (state.mode === 'test') {
     const k = pxPerCss(), hit = state.darts.findIndex(d => Math.hypot(d.p[0] - p[0], d.p[1] - p[1]) < 14 * k);
-    if (hit >= 0) { state.darts.splice(hit, 1); renderDarts(); return; }
+    if (hit >= 0) {
+      // Ziehen verschiebt die Markierung, kurzer Klick entfernt sie
+      state.dragDart = { i: hit, start: p, off: [state.darts[hit].p[0] - p[0], state.darts[hit].p[1] - p[1]], moved: false };
+      view.setPointerCapture(e.pointerId); return;
+    }
     const f = fieldAt(p); if (!f) return;
     if (state.darts.length >= 3) newTurn(true);
     state.darts.push({ p, f }); renderDarts(); return;
@@ -594,6 +598,14 @@ view.addEventListener('pointerdown', e => {
 view.addEventListener('pointermove', e => {
   if (!state.source) return;
   const p = evtPos(e); state.mouse = p;
+  const dd = state.dragDart;
+  if (dd) {
+    if (Math.hypot(p[0] - dd.start[0], p[1] - dd.start[1]) > 4 * pxPerCss()) dd.moved = true;
+    if (dd.moved) {
+      const d = state.darts[dd.i], np = [p[0] + dd.off[0], p[1] + dd.off[1]], f = fieldAt(np);
+      if (d && f) { d.p = np; d.f = f; d.manual = true; renderDarts(); }
+    }
+  }
   if (state.drag) {
     state.pts[state.drag] = [p[0] + state.dragOff[0], p[1] + state.dragOff[1]];
     recompute();
@@ -602,7 +614,11 @@ view.addEventListener('pointermove', e => {
   const f = fieldAt(p);
   $('stScore').textContent = f ? `Feld: ${f.name}  (${f.r.toFixed(1)} mm vom Zentrum)` : '';
 });
-view.addEventListener('pointerup', () => { if (state.drag) { state.drag = null; saveCalibration(); } });
+view.addEventListener('pointerup', () => {
+  if (state.drag) { state.drag = null; saveCalibration(); }
+  const dd = state.dragDart;
+  if (dd) { if (!dd.moved) state.darts.splice(dd.i, 1); state.dragDart = null; renderDarts(); }
+});
 view.addEventListener('pointerleave', () => { state.mouse = null; });
 
 window.addEventListener('keydown', e => {
@@ -626,7 +642,7 @@ function fillMissingFromH() {
   recompute();
 }
 function renderDarts() {
-  $('darts').innerHTML = state.darts.map((d, i) => `<li>Dart ${i + 1}: <b>${d.f.name}</b> <span class="muted">(${d.f.score}${d.idx ? '' : ', von Hand'})</span></li>`).join('');
+  $('darts').innerHTML = state.darts.map((d, i) => `<li>Dart ${i + 1}: <b>${d.f.name}</b> <span class="muted">(${d.f.score}${!d.idx ? ', von Hand' : d.manual ? ', korrigiert' : ''})</span></li>`).join('');
   $('sum').textContent = state.darts.reduce((s, d) => s + d.f.score, 0);
   $('hist').innerHTML = AD.hist.slice(0, 10).map(h => `<li>${h.names} = <b>${h.sum}</b></li>`).join('');
 }
@@ -924,7 +940,7 @@ function analyzeChange(F, M, thr, minBlob) {
   let tot = 0;
   const ref = AD.ref;
   for (let i = 0; i < n; i++) if (M[i]) {
-    const d = pdiff(g, ref, i); if (d <= thr * 0.4) continue;
+    const d = pdiff(g, ref, i); if (d <= thr * 0.4) { D[i] = d; continue; }
     // Schatten: nur dunkler, Farbe (Anteile r:g:b) bleibt gleich -> ignorieren
     const r = g[3 * i], gg = g[3 * i + 1], bb = g[3 * i + 2], s1 = r + gg + bb;
     const r0 = ref[3 * i], g0 = ref[3 * i + 1], b0 = ref[3 * i + 2], s0 = r0 + g0 + b0;
@@ -954,14 +970,17 @@ function analyzeChange(F, M, thr, minBlob) {
   if (T.other && rad(tip) > R.doubleOut + 2 && rad(T.other) < R.doubleOut) { tip = T.other; dir = [-dir[0], -dir[1]]; }
   // Spitze weiterverfolgen: dünne, kontrastarme Spitze mit niedrigerer Schwelle bis zum Ende
   if (dir) {
-    const [tx, ty] = tip, [dx, dy] = dir, low = thr * 0.6; let last = [tx - dx * 0.5, ty - dy * 0.5], miss = 0;
-    for (let st = 1; st < w / 12 && miss < 4; st++) {
+    // Geglättetes Differenzbild: Rauschen mittelt sich weg, dünne Dartteile bleiben sichtbar.
+    // Entlang der Dart-Achse weitersuchen; Lücken (z. B. dunkles Barrel über schwarzem Feld) werden übersprungen.
+    const Db = boxBlur(D, w, h, 1), low = thr * 0.45, maxGap = Math.max(4, Math.round(w / 50));
+    const [tx, ty] = tip, [dx, dy] = dir; let last = [tx - dx, ty - dy], miss = 0;
+    for (let st = 1; st < w / 8 && miss <= maxGap; st++) {
       const cx = tx + dx * st, cy = ty + dy * st; let hit = false;
-      for (let o = -1.5; o <= 1.5; o += 0.75) {
+      for (let o = -1; o <= 1; o += 0.5) {
         const x = Math.round(cx - dy * o), y = Math.round(cy + dx * o);
-        if (x >= 0 && y >= 0 && x < w && y < h && M[y * w + x] && D[y * w + x] > low) { hit = true; break; }
+        if (x >= 0 && y >= 0 && x < w && y < h && M[y * w + x] && Db[y * w + x] > low) { hit = true; break; }
       }
-      if (hit) { last = [cx - dx * 0.5, cy - dy * 0.5]; miss = 0; } else miss++; // -0.5 px: Unschärfesaum
+      if (hit) { last = [cx - dx, cy - dy]; miss = 0; } else miss++; // -1 px: Unschärfesaum
     }
     tip = last;
   }
