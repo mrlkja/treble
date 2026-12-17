@@ -936,7 +936,9 @@ function boardMask(w, h, s) {
   const M = new Uint8Array(w * h); let n = 0;
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     const [bx, by] = apply(state.Hinv, (x + 0.5) / s, (y + 0.5) / s);
-    if (bx * bx + by * by < 235 * 235) { M[y * w + x] = 1; n++; }
+    // 2 = Scheibe, 1 = Umgebung (dort ragen bei seitlicher Kamera die Flights hin)
+    const r2 = bx * bx + by * by;
+    if (r2 < 200 * 200) { M[y * w + x] = 2; n++; } else if (r2 < 420 * 420) { M[y * w + x] = 1; n++; }
   }
   AD.mask = M; AD.maskKey = key; AD.maskN = n; return M;
 }
@@ -967,7 +969,12 @@ function analyzeChange(F, M, thr, minBlob) {
   });
   if (gone) { newTurn(true); setRef(g); setCount('Darts gezogen – neue Runde. Bereit!'); return; }
   let tot = 0;
-  const ref = AD.ref;
+  // Belichtungsausgleich: Webcams regeln Helligkeit/Farbe nach – Referenz kanalweise angleichen
+  const sum = [0, 0, 0], sum0 = [0, 0, 0];
+  for (let i = 0; i < n; i += 3) if (M[i]) for (let c = 0; c < 3; c++) { sum[c] += g[3 * i + c]; sum0[c] += AD.ref[3 * i + c]; }
+  const gain = sum.map((v, c) => sum0[c] > 0 ? Math.min(1.5, Math.max(0.67, v / sum0[c])) : 1);
+  const ref = new Uint8ClampedArray(AD.ref.length);
+  for (let i = 0; i < ref.length; i++) ref[i] = AD.ref[i] * gain[i % 3];
   for (let i = 0; i < n; i++) if (M[i]) {
     const d = pdiff(g, ref, i); if (d <= thr * 0.4) { D[i] = d; continue; }
     // Schatten: nur dunkler, Farbe (Anteile r:g:b) bleibt gleich -> ignorieren
@@ -978,14 +985,15 @@ function analyzeChange(F, M, thr, minBlob) {
     D[i] = d; if (d > thr) { B[i] = 1; tot++; }
   }
   if (tot > AD.maskN * 0.25) { setRef(g); setCount('Große Veränderung (Licht/Kamera?) – Referenz neu gesetzt.'); return; }
-  const comps = components(B, w, h, minBlob);
+  // Nur Flächen, die auf der Scheibe beginnen, gelten als Dart (Rest darf außerhalb liegen)
+  const all = components(B, w, h, minBlob), comps = all.filter(c => c.some(i => M[i] === 2));
   if (!comps.length) { setRef(g); setCount('Bereit – wirf!'); return; }
   comps.sort((a, b) => b.length - a.length);
   // Teile desselben Darts (z. B. Flight und Barrel getrennt) zusammenfassen
   const box = c => { let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1; c.forEach(i => { const x = i % w, y = (i / w) | 0; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }); return [x0, y0, x1, y1]; };
   const gap = Math.max(12, w / 25), mb = box(comps[0]);
   let idx = comps[0];
-  comps.slice(1).forEach(c => {
+  all.filter(c => c !== comps[0]).forEach(c => {
     const b = box(c);
     if (b[0] - gap <= mb[2] && b[2] + gap >= mb[0] && b[1] - gap <= mb[3] && b[3] + gap >= mb[1]) idx = idx.concat(c);
   });
@@ -1065,9 +1073,47 @@ function components(B, w, h, minSize) {
   return out;
 }
 // Spitze einer Dart-Fläche. out = Bildrichtung "aus der Scheibe heraus" (oder null).
+// Dart als Linie: vom Flight (am weitesten "aus der Scheibe heraus") die Gerade mit den meisten
+// Pixeln Richtung Scheibe suchen. Der Schatten liegt auf einer anderen Geraden und fällt so heraus.
+// Spitze = Ende dieser Geraden (dort setzt bei echten Bildern auch der Schatten an).
+function tipByLine(X, Y, out, w) {
+  const n = X.length; if (n < 15) return null;
+  const pr = X.map((x, k) => x * out[0] + Y[k] * out[1]), cut = pr.slice().sort((a, b) => a - b)[Math.floor(n * 0.9)];
+  let ax = 0, ay = 0, an = 0;
+  for (let k = 0; k < n; k++) if (pr[k] >= cut) { ax += X[k]; ay += Y[k]; an++; }
+  ax /= an; ay /= an;
+  // Bewertung = längste zusammenhängende Kette ab dem Flight (Lücken bis maxGap erlaubt).
+  // Der Schatten hängt nur über den Dart am Flight – die längste Kette ist also der Dart selbst.
+  let maxT = 0; for (let k = 0; k < n; k++) maxT = Math.max(maxT, Math.hypot(X[k] - ax, Y[k] - ay));
+  const bins = new Uint8Array(Math.ceil(maxT) + 2), base = Math.atan2(-out[1], -out[0]);
+  const maxGap = Math.max(12, Math.round(w / 20)); // Schaft ist oft unsichtbar
+  let best = -1, bang = base, last = 0;
+  for (let da = -80; da <= 80; da += 0.5) {
+    const a = base + da * deg, ux = Math.cos(a), uy = Math.sin(a); bins.fill(0);
+    for (let k = 0; k < n; k++) {
+      const dx = X[k] - ax, dy = Y[k] - ay, t = dx * ux + dy * uy;
+      if (t >= 0 && Math.abs(dy * ux - dx * uy) <= 2) bins[Math.round(t)] = 1;
+    }
+    let run = 0, gap = 0, cnt = 0;
+    for (let t = 0; t < bins.length; t++) { if (bins[t]) { run = t; gap = 0; cnt++; } else if (++gap > maxGap) break; }
+    const sc = run + cnt * 0.01;
+    if (sc > best) { best = sc; bang = a; last = run; }
+  }
+  const ux = Math.cos(bang), uy = Math.sin(bang), perp = [];
+  for (let k = 0; k < n; k++) {
+    const dx = X[k] - ax, dy = Y[k] - ay, t = dx * ux + dy * uy, q = dy * ux - dx * uy;
+    if (t >= 0 && Math.abs(q) <= 2) { const ti = Math.round(t); (perp[ti] = perp[ti] || []).push(q); }
+  }
+  if (last < 6) return null;
+  let qs = 0, qn = 0;
+  for (let t = Math.max(0, last - 2); t <= last; t++) (perp[t] || []).forEach(q => { qs += q; qn++; });
+  const qm = qn ? qs / qn : 0;
+  return { tip: [ax + ux * last - uy * qm, ay + uy * last + ux * qm], dir: [ux, uy], other: [ax, ay] };
+}
 function tipOf(idx, w, out) {
   const n = idx.length; let mx = 0, my = 0;
   const X = idx.map(i => i % w), Y = idx.map(i => (i / w) | 0);
+  if (out) { const L = tipByLine(X, Y, out, w); if (L) return L; }
   for (let k = 0; k < n; k++) { mx += X[k]; my += Y[k]; } mx /= n; my /= n;
   let a = 0, b = 0, c = 0;
   for (let k = 0; k < n; k++) { const dx = X[k] - mx, dy = Y[k] - my; a += dx * dx; b += dx * dy; c += dy * dy; }
