@@ -114,6 +114,11 @@
     <p class="muted">Niedrigere Schwelle = empfindlicher. Klick ins Bild fügt einen Dart von Hand hinzu. Markierung ziehen = korrigieren, kurz anklicken = entfernen. Kamera muss fest stehen, Licht möglichst gleichmäßig.</p>
     <h2>Letzte Runden</h2>
     <ul id="hist" class="muted"></ul>
+    <h2>Fehlersuche</h2>
+    <div class="row"><label><input type="checkbox" id="showDbg"> Erkennung anzeigen</label></div>
+    <p class="muted" style="margin:0">Pink = erkannte Dart-Fläche, gelb = Ende der Fläche, türkis = gezählte Spitze.</p>
+    <div class="row"><label><input type="checkbox" id="keepDbg"> Testdaten mitschneiden</label></div>
+    <div class="row"><button id="btnDbg" disabled>Testdaten herunterladen (0)</button></div>
   </div>
 
   <h2>Anzeige</h2>
@@ -488,6 +493,7 @@ function frame() {
     }
     drawGrid(ctx, state.H, +$('lw').value * k);
   }
+  if (state.mode === 'test' && $('showDbg').checked && AD.lastDbg) drawDbg(ctx, k);
   if (state.mode === 'cal') drawHandles(ctx, k);
   else state.darts.forEach((d, i) => {
     ctx.save(); ctx.strokeStyle = '#ff3df0'; ctx.lineWidth = 2 * k;
@@ -498,6 +504,20 @@ function frame() {
   drawLoupe(src);
 }
 
+// Zeigt die zuletzt erkannte Dart-Fläche, ihre Achse und die gefundene Spitze
+function drawDbg(c, k) {
+  const D = AD.lastDbg, s = D.s, px = v => (v + 0.5) / s;
+  c.save(); c.fillStyle = 'rgba(255,0,200,.45)';
+  D.idx.forEach(i => c.fillRect((i % D.w) / s, ((i / D.w) | 0) / s, 1 / s, 1 / s));
+  if (D.other) {
+    c.strokeStyle = '#ffd400'; c.lineWidth = 1.5 * k; c.setLineDash([6 * k, 4 * k]);
+    c.beginPath(); c.moveTo(px(D.other[0]), px(D.other[1])); c.lineTo(px(D.tip[0]), px(D.tip[1])); c.stroke(); c.setLineDash([]);
+  }
+  c.strokeStyle = '#ffd400'; c.lineWidth = 2 * k;
+  c.beginPath(); c.arc(px(D.tip0[0]), px(D.tip0[1]), 5 * k, 0, 7); c.stroke();
+  c.strokeStyle = '#00e5ff'; c.beginPath(); c.arc(px(D.tip[0]), px(D.tip[1]), 8 * k, 0, 7); c.stroke();
+  c.restore();
+}
 function drawLoupe(src) {
   if (state.mode !== 'cal') return;
   const L = $('loupe'), c = L.getContext('2d'), Z = 6, S = L.width;
@@ -891,8 +911,17 @@ function rotateCal(dir) {
 // Sobald nach einer Bewegung wieder Ruhe ist, wird die neue Veränderung ausgewertet:
 // längliche Fläche = Dart, das schmale Ende = Spitze.
 // ---------------------------------------------------------------------------
-const AD = { ref: null, prev: null, stable: 0, done: true, last: 0, mask: null, maskKey: '', maskN: 0, hist: [] };
+const AD = { log: [], lastDbg: null, refFull: null, ref: null, prev: null, stable: 0, done: true, last: 0, mask: null, maskKey: '', maskN: 0, hist: [] };
 const setCount = t => { $('countMsg').textContent = t; };
+const snapCanvas = document.createElement('canvas');
+function snapFull() {
+  const src = sourceEl(); if (!src) return null;
+  snapCanvas.width = state.W; snapCanvas.height = state.Ht;
+  snapCanvas.getContext('2d').drawImage(src, 0, 0, state.W, state.Ht);
+  return snapCanvas.toDataURL('image/jpeg', 0.9);
+}
+// Neues Referenzbild (Zustand vor dem nächsten Wurf); bei Mitschnitt auch in voller Auflösung merken
+function setRef(g) { AD.ref = g; AD.refFull = $('keepDbg').checked ? snapFull() : null; }
 function grayGrab() {
   // Farbbild (RGB) in kleiner Auflösung – Farbe macht silberne Spitzen auf hellem Grund sichtbar
   const f = grab(640); if (!f) return null;
@@ -917,7 +946,7 @@ function autoTick(now) {
   const F = grayGrab(); if (!F) return;
   const M = boardMask(F.w, F.h, F.s), n = F.w * F.h;
   if (!AD.ref || AD.ref.length !== F.g.length) {
-    AD.ref = F.g; AD.prev = F.g; AD.done = true; setCount('Bereit – wirf!'); return;
+    setRef(F.g); AD.prev = F.g; AD.done = true; setCount('Bereit – wirf!'); return;
   }
   const thr = +$('sens').value, minBlob = Math.max(20, n * 0.00006);
   let moving = 0;
@@ -936,7 +965,7 @@ function analyzeChange(F, M, thr, minBlob) {
     d.idx.forEach((i, k) => { if (Math.max(Math.abs(g[3 * i] - d.bg[3 * k]), Math.abs(g[3 * i + 1] - d.bg[3 * k + 1]), Math.abs(g[3 * i + 2] - d.bg[3 * k + 2])) < thr) same++; });
     return same / d.idx.length > 0.6;
   });
-  if (gone) { newTurn(true); AD.ref = g; setCount('Darts gezogen – neue Runde. Bereit!'); return; }
+  if (gone) { newTurn(true); setRef(g); setCount('Darts gezogen – neue Runde. Bereit!'); return; }
   let tot = 0;
   const ref = AD.ref;
   for (let i = 0; i < n; i++) if (M[i]) {
@@ -948,9 +977,9 @@ function analyzeChange(F, M, thr, minBlob) {
         Math.abs(r / s1 - r0 / s0) + Math.abs(gg / s1 - g0 / s0) + Math.abs(bb / s1 - b0 / s0) < 0.1) continue;
     D[i] = d; if (d > thr) { B[i] = 1; tot++; }
   }
-  if (tot > AD.maskN * 0.25) { AD.ref = g; setCount('Große Veränderung (Licht/Kamera?) – Referenz neu gesetzt.'); return; }
+  if (tot > AD.maskN * 0.25) { setRef(g); setCount('Große Veränderung (Licht/Kamera?) – Referenz neu gesetzt.'); return; }
   const comps = components(B, w, h, minBlob);
-  if (!comps.length) { AD.ref = g; setCount('Bereit – wirf!'); return; }
+  if (!comps.length) { setRef(g); setCount('Bereit – wirf!'); return; }
   comps.sort((a, b) => b.length - a.length);
   // Teile desselben Darts (z. B. Flight und Barrel getrennt) zusammenfassen
   const box = c => { let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1; c.forEach(i => { const x = i % w, y = (i / w) | 0; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }); return [x0, y0, x1, y1]; };
@@ -972,7 +1001,7 @@ function analyzeChange(F, M, thr, minBlob) {
   if (dir) {
     // Geglättetes Differenzbild: Rauschen mittelt sich weg, dünne Dartteile bleiben sichtbar.
     // Entlang der Dart-Achse weitersuchen; Lücken (z. B. dunkles Barrel über schwarzem Feld) werden übersprungen.
-    const Db = boxBlur(D, w, h, 1), low = thr * 0.45, maxGap = Math.max(4, Math.round(w / 50));
+    const Db = boxBlur(D, w, h, 1), low = thr * 0.45, maxGap = Math.max(2, Math.round(w / 160));
     const [tx, ty] = tip, [dx, dy] = dir; let last = [tx - dx, ty - dy], miss = 0;
     for (let st = 1; st < w / 8 && miss <= maxGap; st++) {
       const cx = tx + dx * st, cy = ty + dy * st; let hit = false;
@@ -990,7 +1019,13 @@ function analyzeChange(F, M, thr, minBlob) {
   const bg = new Uint8ClampedArray(3 * idx.length);
   idx.forEach((i, k) => { bg[3 * k] = AD.ref[3 * i]; bg[3 * k + 1] = AD.ref[3 * i + 1]; bg[3 * k + 2] = AD.ref[3 * i + 2]; });
   state.darts.push({ p, f, idx: Int32Array.from(idx), bg, w });
-  renderDarts(); AD.ref = g;
+  AD.lastDbg = { idx, w, s: F.s, tip0: T.tip, other: T.other, tip, dir };
+  if ($('keepDbg').checked) {
+    AD.log.push({ time: new Date().toISOString(), result: f.name, tip_px: p, before: AD.refFull, after: snapFull() });
+    if (AD.log.length > 15) AD.log.shift();
+    $('btnDbg').disabled = false; $('btnDbg').textContent = `Testdaten herunterladen (${AD.log.length})`;
+  }
+  renderDarts(); setRef(g);
   setCount(`Dart erkannt: ${f.name}`);
 }
 // Kamera-Lage aus der Homographie schätzen (Brennweite ≈ 0,8 × Bildbreite, übliche Webcam)
@@ -1075,6 +1110,13 @@ $('modeCal').onclick = () => setMode('cal');
 $('modeTest').onclick = () => setMode('test');
 $('btnClear').onclick = () => { newTurn(true); AD.ref = null; };
 $('btnAuto').onclick = autoCalibrate;
+$('keepDbg').onchange = () => { if ($('keepDbg').checked) AD.refFull = snapFull(); };
+$('btnDbg').onclick = () => {
+  const data = { app: 'TREBLE', width: state.W, height: state.Ht, homography: state.H, threshold: +$('sens').value, entries: AD.log };
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
+  a.download = 'treble-testdaten.json'; a.click();
+};
 $('rotL').onclick = () => rotateCal(1);
 $('rotR').onclick = () => rotateCal(-1);
 $('btnReset').onclick = () => {
